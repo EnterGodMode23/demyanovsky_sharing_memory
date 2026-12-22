@@ -474,6 +474,9 @@ def test_scenario_3_monitoring_history(live_server):
 ```
 memory.demyanovskiy.ru {
     encode
+    request_body {
+        max_size 1MB
+    }
     reverse_proxy memory:8000
 }
 ```

@@ -1,6 +1,6 @@
 # PROGRESS — сервер персональной памяти
 
-Обновлено: 2026-12-22. Ветка `feature/personal-memory`.
+Обновлено: 2026-12-23. Ветка `feature/personal-memory`. Task 9 выполнен.
 
 ## Что реализовано
 
@@ -14,6 +14,14 @@
   - `add_event` ловит `sqlite3.IntegrityError` при гонке одинакового `idempotency_key` и возвращает первое событие; тест с потоками;
   - `Dockerfile` ставит зависимости по `uv.lock` (`uv sync --frozen --no-dev`);
   - граничные значения: `offset` > 2^63−1 → 422, огромный `id` → 404, переполнение даты → 422; явный `null` в PATCH → 422; `/docs`, `/redoc`, `/openapi.json` отключены.
+- Task 9: живой деплой на `vpn-admin`:
+  - код в `/opt/memory` (по `uv.lock`), образ собран, контейнер `memory` healthy, порты не опубликованы;
+  - Caddy: бэкап `/opt/remnawave/caddy/Caddyfile.bak.*`, блок `memory.demyanovskiy.ru` с `encode`, `request_body { max_size 1MB }`, `reverse_proxy memory:8000`; validate + reload, HTTPS-сертификат Let's Encrypt, `GET /healthz` → 200;
+  - ключи `opencode`, `codex`, `phone`, `relmar-monitor` в `/opt/memory/keys.env` (chmod 600), `list-keys` показывает 4 клиента;
+  - cron `/etc/cron.d/memory-backup` (`0 4 * * * root docker exec memory python -m app.cli backup`), ручной бэкап `memory-20261222-142146.db` проверен (clients 4);
+  - живая приёмка по HTTPS: HTTP-сценарии 2 и 3 (15 проверок) и MCP-сценарии 1 и 3 (34 проверки) — PASS; тестовые записи удалены, БД: clients 4, memories 0, events 0, FTS integrity-check ok;
+  - локально `MEMORY_TOKEN` установлен в пользовательскую переменную окружения из ключа `opencode` (значение не выводилось); `opencode.json` содержит сервер `memory`;
+  - временный SSH-ключ развёртывания и временные файлы удалены.
 
 ## Принятые решения
 
@@ -22,27 +30,24 @@
 - В CLI ошибки (`AppError`, `ValueError`, `sqlite3.Error`, `OSError`) печатаются как `error: ...` в stderr с кодом возврата 1; `backup` не создаёт БД, если её нет.
 - HTTP-обработчики записи коммитят явно до ответа (`conn.commit()`), потому что FastAPI закрывает yield-зависимости после отправки ответа.
 - В глобальный `~/.config/opencode/opencode.json` добавлен сервер `memory` (`type: remote`, `url: https://memory.demyanovskiy.ru/mcp`, `oauth: false`, `Authorization: Bearer {env:MEMORY_TOKEN}`).
-- Gateway MCP в OpenCode подвисает на синхронных job-вызовах; для деплоя используется временный локальный HTTP-клиент к `https://trygateway.sh/mcp` (в temp, не в репозитории): `execute_command` с `wait_seconds: 0` + опрос `get_job`.
-- Подробный ledger и ruling'и: `.superpowers/sdd/2026-12-21-personal-memory/progress.md` (вне git).
+- Gateway MCP в OpenCode подвисает на синхронных job-вызовах; для деплоя использовался временный локальный HTTP-клиент к `https://trygateway.sh/mcp` (вне репозитория, удалён) и прямой SSH с временным ключом (ключ удалён с сервера и локально).
+- `opencode mcp list` после деплоя показывает закэшированный статус `memory` с ошибкой TLS-пробы до деплоя (вызов отвечает ~0.2 с и не делает сетевых запросов); нужен перезапуск OpenCode, чтобы подхватились `MEMORY_TOKEN` и новый сертификат.
 
 ## Проверки
 
-- `uv run pytest -q`: 28 passed (Tasks 1–7 + тесты на находки ревью).
+- `uv run pytest -q`: 28 passed.
 - `tests/test_scenarios.py` прогнан 15 раз подряд после фиксов — 0 падений.
+- Живая приёмка на `vpn-admin`: HTTP-сценарии 2 и 3 — 15/15 PASS; MCP-сценарии 1 и 3 — 34/34 PASS; `https://memory.demyanovskiy.ru/healthz` → 200.
+- После очистки тестовых записей: `clients=4`, `memories=0`, `events=0`, FTS integrity-check ok.
+- Ручной бэкап через CLI создан и открывается; cron-запуск в 04:00 не дожидались.
 
 ## Что осталось
 
-- Task 9 (в процессе, подтверждение пользователя получено):
-  1. загрузка релиза в `/opt/memory` и распаковка — выполняется;
-  2. `docker compose build && docker compose up -d`, `docker ps`, healthz из Caddy;
-  3. бэкап `/opt/remnawave/caddy/Caddyfile`, блок `memory.demyanovskiy.ru` (+ `request_body { max_size 1MB }`), validate + reload, `https://memory.demyanovskiy.ru/healthz`;
-  4. ключи `opencode`/`codex`/`phone`/`relmar-monitor` в `/opt/memory/keys.env` (chmod 600, не печатать), `list-keys`;
-  5. `/etc/cron.d/memory-backup` (`0 4 * * * root docker exec memory python -m app.cli backup`), ручной бэкап, проверка файла и данных;
-  6. живая приёмка HTTP (curl) и MCP по HTTPS; локально — `MEMORY_TOKEN` в окружении пользователя (без вывода токена) и `opencode mcp list` → connected;
-  7. `task-done` для Task 9, финальный `uv run pytest -v`, чистый `git status`.
-- `finishing-a-development-branch` (слияние ветки).
-- Локальный Docker недоступен — сборка образа проверяется только на `vpn-admin`.
+- Перезапустить OpenCode (чтобы подхватить пользовательский `MEMORY_TOKEN` и сбросить кэш статуса MCP) и убедиться, что `memory` в `/mcps` / `opencode mcp list` стал connected.
+- Завершить ветку `feature/personal-memory` (`finishing-a-development-branch`); push и публикация — только с согласия пользователя.
+- Локальный Docker недоступен — сборка образа проверялась только на `vpn-admin`.
+- Codex на машине не установлен — его конфиг остаётся в README.
 
 ## С какого места продолжать
 
-Task 9, шаг 2: проверить результат фоновой загрузки `/opt/memory/release.tar.gz`, затем `cd /opt/memory && docker compose build && docker compose up -d`. Временные помощники: `C:\Users\Савелий\AppData\Local\Temp\opencode\gw_exec.py` (JSON на stdin: `server`, `command`, опционально `upload_local`/`remote_path`), архив `C:\Users\Public\oc-release.tar.gz`. Скрипты плана: `C:/Users/Савелий/.cache/opencode/npm/git-superpowers-0958a5557860/1797858972216/node_modules/superpowers/skills/executing-plans/scripts` (`task-start`, `task-done`), bash — `C:\Program Files\Git\bin\bash.exe`.
+Task 9 завершён и закоммичен. Осталось перезапустить OpenCode и проверить подключение `memory`, затем смержить ветку по навыку `finishing-a-development-branch`.

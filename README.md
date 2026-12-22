@@ -33,7 +33,7 @@ DNS: A-запись `memory.demyanovskiy.ru → 139.100.225.63` (DNS only).
 ```bash
 # на сервере
 mkdir -p /opt/memory/data /opt/memory/backups
-# доставить Dockerfile, .dockerignore, docker-compose.yml, pyproject.toml, app/ в /opt/memory/
+# доставить Dockerfile, .dockerignore, docker-compose.yml, pyproject.toml, uv.lock, app/ в /opt/memory/
 cd /opt/memory && docker compose build && docker compose up -d
 docker ps                       # memory healthy
 docker exec caddy wget -qO- http://memory:8000/healthz
@@ -48,6 +48,9 @@ docker exec caddy wget -qO- http://memory:8000/healthz
 ```
 memory.demyanovskiy.ru {
     encode
+    request_body {
+        max_size 1MB
+    }
     reverse_proxy memory:8000
 }
 ```
