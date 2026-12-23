@@ -1,3 +1,9 @@
+import base64
+import hashlib
+import secrets
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qs, urlsplit
+
 import httpx
 
 from app import auth, db
@@ -92,3 +98,339 @@ def test_mcp_401_has_www_authenticate(live_server):
     assert r.headers["www-authenticate"] == (
         f'Bearer resource_metadata="{base_url}/.well-known/oauth-protected-resource"'
     )
+
+
+def _verifier():
+    return secrets.token_urlsafe(64)
+
+
+def _challenge(verifier):
+    digest = hashlib.sha256(verifier.encode()).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+
+
+def _authorize_params(cid, verifier, **overrides):
+    params = {
+        "response_type": "code",
+        "client_id": cid,
+        "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+        "code_challenge": _challenge(verifier),
+        "code_challenge_method": "S256",
+        "state": "st-123",
+        "scope": "memory_read memory_write",
+    }
+    params.update(overrides)
+    return params
+
+
+def _login(base_url, params, password=PASSWORD):
+    return httpx.post(
+        base_url + "/oauth/authorize",
+        data={**params, "password": password},
+        follow_redirects=False,
+        timeout=10,
+    )
+
+
+def _code_from(response):
+    assert response.status_code == 302, response.text
+    loc = urlsplit(response.headers["location"])
+    q = parse_qs(loc.query)
+    assert q["state"] == ["st-123"]
+    return q["code"][0]
+
+
+def _token(base_url, data):
+    return httpx.post(base_url + "/oauth/token", data=data, timeout=10)
+
+
+def test_authorize_form_wrong_password_and_validation(live_server, monkeypatch):
+    base_url, db_path = live_server
+    _configure(db_path, monkeypatch)
+    cid = _register(base_url).json()["client_id"]
+    v = _verifier()
+    r = httpx.get(base_url + "/oauth/authorize", params=_authorize_params(cid, v), timeout=10)
+    assert r.status_code == 200 and "<form" in r.text and 'type="password"' in r.text
+    r = _login(base_url, _authorize_params(cid, v), password="wrong")
+    assert r.status_code == 401 and "location" not in r.headers
+    assert (
+        httpx.get(
+            base_url + "/oauth/authorize",
+            params=_authorize_params(cid, v, code_challenge_method="plain"),
+            timeout=10,
+        ).status_code
+        == 400
+    )
+    assert (
+        httpx.get(
+            base_url + "/oauth/authorize",
+            params=_authorize_params(cid, v, redirect_uri="https://evil.com/x"),
+            timeout=10,
+        ).status_code
+        == 400
+    )
+    assert (
+        httpx.get(
+            base_url + "/oauth/authorize",
+            params=_authorize_params(cid, v, client_id="oc_unknown"),
+            timeout=10,
+        ).status_code
+        == 400
+    )
+    assert (
+        httpx.get(
+            base_url + "/oauth/authorize",
+            params=_authorize_params(cid, v, resource="https://evil.com"),
+            timeout=10,
+        ).status_code
+        == 400
+    )
+    r = httpx.get(
+        base_url + "/oauth/authorize",
+        params=_authorize_params(cid, v, scope="root"),
+        timeout=10,
+    )
+    assert r.status_code == 400 and r.json()["error"] == "invalid_scope"
+    for uri in [
+        "https://chatgpt.com/connector/oauth/a?x=1",
+        "https://chatgpt.com/connector/oauth/a#frag",
+        "https://user@chatgpt.com/connector/oauth/a",
+        "https://chatgpt.com:443/connector_platform_oauth_redirect",
+        "https://chatgpt.com/connector/oauth/a/b",
+        "https://chatgpt.com/connector/oauth/кириллица",
+    ]:
+        r = httpx.get(
+            base_url + "/oauth/authorize",
+            params=_authorize_params(cid, v, redirect_uri=uri),
+            timeout=10,
+        )
+        assert r.status_code == 400, uri
+    for content_type, content in [
+        ("application/json", b"{}"),
+        ("application/x-www-form-urlencoded", b""),
+    ]:
+        r = httpx.post(
+            base_url + "/oauth/authorize",
+            content=content,
+            headers={"content-type": content_type},
+            follow_redirects=False,
+            timeout=10,
+        )
+        assert r.status_code == 400 and r.json()["error"] == "invalid_request"
+    # битый хеш пароля в env не даёт 500
+    monkeypatch.setenv("MEMORY_OAUTH_PASSWORD_HASH", "garbage")
+    r = _login(base_url, _authorize_params(cid, v))
+    assert r.status_code == 401
+    monkeypatch.delenv("MEMORY_OAUTH_PASSWORD_HASH")
+    assert (
+        httpx.get(
+            base_url + "/oauth/authorize",
+            params=_authorize_params(cid, v),
+            timeout=10,
+        ).status_code
+        == 503
+    )
+
+
+def test_code_flow_and_token_use(live_server, monkeypatch):
+    base_url, db_path = live_server
+    _configure(db_path, monkeypatch)
+    cid = _register(base_url).json()["client_id"]
+    v = _verifier()
+    params = _authorize_params(cid, v, scope="memory_read memory_write events_read events_write")
+    resp = _login(base_url, params)
+    assert resp.headers["location"].startswith(
+        "https://chatgpt.com/connector_platform_oauth_redirect?"
+    )
+    code = _code_from(resp)
+    with db.open_db(db_path) as conn:
+        row = conn.execute("SELECT code_hash FROM oauth_codes").fetchone()
+        assert row["code_hash"] == auth.hash_token(code) and row["code_hash"] != code
+    token_data = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "client_id": cid,
+        "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+        "code_verifier": v,
+        "resource": base_url,
+    }
+    r = _token(base_url, token_data)
+    assert r.status_code == 200, r.text
+    tok = r.json()
+    assert tok["token_type"] == "Bearer" and tok["expires_in"] == 3600
+    assert tok["access_token"].startswith("mem_oa_") and tok["refresh_token"].startswith("mem_or_")
+    assert tok["scope"] == "memory_read memory_write"
+    assert "cache-control" in r.headers and "no-store" in r.headers["cache-control"]
+    with db.open_db(db_path) as conn:
+        hashes = {row["token_hash"] for row in conn.execute("SELECT token_hash FROM oauth_tokens")}
+        assert hashes == {
+            auth.hash_token(tok["access_token"]),
+            auth.hash_token(tok["refresh_token"]),
+        }
+    # повтор кода
+    r2 = _token(base_url, token_data)
+    assert r2.status_code == 400 and r2.json()["error"] == "invalid_grant"
+    # неверный verifier / redirect / resource / client
+    for field, value in [
+        ("code_verifier", _verifier()),
+        ("redirect_uri", "https://chatgpt.com/connector/oauth/abc_DEF-123"),
+        ("resource", base_url + "/mcp"),
+        ("client_id", "oc_unknown"),
+    ]:
+        fresh = _code_from(_login(base_url, params))
+        bad = {**token_data, "code": fresh, field: value}
+        r = _token(base_url, bad)
+        assert r.status_code == 400 and r.json()["error"] == "invalid_grant", field
+    # access-токен работает в /v1, source = chatgpt
+    headers = {"Authorization": f"Bearer {tok['access_token']}"}
+    r = httpx.post(
+        base_url + "/v1/memories",
+        headers=headers,
+        json={"text": "из ChatGPT", "area": "inbox", "type": "note"},
+        timeout=10,
+    )
+    assert r.status_code == 201 and r.json()["source"] == "chatgpt"
+    # истёкший/неизвестный/битый код и мусорное тело
+    r = httpx.post(
+        base_url + "/oauth/token",
+        content=b"grant_type=bogus",
+        headers={"content-type": "text/plain"},
+        timeout=10,
+    )
+    assert r.status_code == 400 and r.json()["error"] == "invalid_request"
+    fresh = _code_from(_login(base_url, params))
+    with db.open_db(db_path) as conn:
+        conn.execute("UPDATE oauth_codes SET expires_at='2000-01-01T00:00:00.000000Z'")
+    r = _token(base_url, {**token_data, "code": fresh})
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+
+
+def test_refresh_rotation_and_expiry(live_server, monkeypatch):
+    base_url, db_path = live_server
+    _configure(db_path, monkeypatch)
+    cid = _register(base_url).json()["client_id"]
+    v = _verifier()
+    code = _code_from(_login(base_url, _authorize_params(cid, v)))
+    tok = _token(
+        base_url,
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": cid,
+            "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+            "code_verifier": v,
+        },
+    ).json()
+    r = _token(
+        base_url,
+        {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"], "client_id": cid},
+    )
+    assert r.status_code == 200
+    new = r.json()
+    assert new["refresh_token"] != tok["refresh_token"]
+    r = _token(
+        base_url,
+        {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"], "client_id": cid},
+    )
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    r = httpx.get(
+        base_url + "/v1/memories",
+        headers={"Authorization": f"Bearer {new['access_token']}"},
+        timeout=10,
+    )
+    assert r.status_code == 200
+    with db.open_db(db_path) as conn:
+        conn.execute(
+            "UPDATE oauth_tokens SET expires_at='2000-01-01T00:00:00.000000Z' WHERE kind='refresh'"
+        )
+    r = _token(
+        base_url,
+        {"grant_type": "refresh_token", "refresh_token": new["refresh_token"], "client_id": cid},
+    )
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    r = httpx.get(
+        base_url + "/v1/memories",
+        headers={"Authorization": f"Bearer {new['access_token']}"},
+        timeout=10,
+    )
+    assert r.status_code == 200  # access ещё жив
+
+
+def test_password_change_invalidates_tokens_and_codes(live_server, monkeypatch):
+    base_url, db_path = live_server
+    _configure(db_path, monkeypatch)
+    cid = _register(base_url).json()["client_id"]
+    v = _verifier()
+    params = _authorize_params(cid, v)
+    code = _code_from(_login(base_url, params))
+    tok = _token(
+        base_url,
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": cid,
+            "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+            "code_verifier": v,
+        },
+    ).json()
+    code2 = _code_from(_login(base_url, params))
+    monkeypatch.setenv("MEMORY_OAUTH_PASSWORD_HASH", auth.hash_password("rotated"))
+    r = _token(
+        base_url,
+        {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"], "client_id": cid},
+    )
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    r = _token(
+        base_url,
+        {
+            "grant_type": "authorization_code",
+            "code": code2,
+            "client_id": cid,
+            "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+            "code_verifier": v,
+        },
+    )
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    r = httpx.get(
+        base_url + "/v1/memories",
+        headers={"Authorization": f"Bearer {tok['access_token']}"},
+        timeout=10,
+    )
+    assert r.status_code == 401
+
+
+def test_code_and_refresh_single_use_under_concurrency(live_server, monkeypatch):
+    base_url, db_path = live_server
+    _configure(db_path, monkeypatch)
+    cid = _register(base_url).json()["client_id"]
+    v = _verifier()
+    params = _authorize_params(cid, v)
+    code = _code_from(_login(base_url, params))
+    data = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "client_id": cid,
+        "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+        "code_verifier": v,
+    }
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = sorted(
+            r.status_code for r in pool.map(lambda _: _token(base_url, data), range(2))
+        )
+    assert statuses == [200, 400]
+    # отдельный валидный flow для refresh-гонки
+    v2 = _verifier()
+    tok = _token(
+        base_url,
+        {
+            "grant_type": "authorization_code",
+            "code": _code_from(_login(base_url, _authorize_params(cid, v2))),
+            "client_id": cid,
+            "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+            "code_verifier": v2,
+        },
+    ).json()
+    refresh = {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"], "client_id": cid}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = sorted(pool.map(lambda _: _token(base_url, refresh).status_code, range(2)))
+    assert statuses == [200, 400]
