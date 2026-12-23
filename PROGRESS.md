@@ -10,7 +10,8 @@
   - схема БД v3: таблицы `oauth_clients`, `oauth_codes`, `oauth_tokens` с каскадным удалением при `revoke-key`; в БД только SHA-256 хеши кодов/токенов; смена/удаление `MEMORY_OAUTH_PASSWORD_HASH` инвалидирует все OAuth-сессии;
   - CLI: `hash-password`, `create-oauth-client`; OAuth access-токены принимаются в `auth.authenticate`, поэтому `/v1/*` и MCP работают с `source="chatgpt"` и обычными проверками `scopes`;
   - спека `docs/superpowers/specs/2026-12-23-mcp-oauth-chatgpt-design.md`, план `docs/superpowers/plans/2026-12-23-mcp-oauth-chatgpt.md`, тесты `tests/test_oauth.py` и обновления существующих (49 passed);
-  - деплой и живая проверка на `vpn-admin`: ожидают выполнения.
+  - усиление после ревью: ограничение итераций PBKDF2, лимит redirect URI (5) и регистраций (20) с очисткой истёкших кодов/токенов, throttle входа (5 ошибок → 429), проверка пароля в threadpool, generic-ошибка authorize, кавычки в `oauth.env`;
+  - деплой на `vpn-admin`: бэкап `memory-20261223-004008.db`, образ собран, БД мигрирована до v3, `oauth.env` (chmod 600) и клиент `chatgpt` созданы, контейнер healthy; живая HTTPS-проверка discovery, 401 `WWW-Authenticate`, DCR, authorize, token, refresh-ротация и MCP `tools/list` — PASS; пароль владельца передан вне чата и на сервере не хранится.
 
 - Task 10 (экономия токенов MCP):
   - MCP-ответы по умолчанию компактные: `save_memory`/`update_memory` без эха `text`, `add_event` без эха `data` (с `created`), `search_memory` режет текст до 400 символов с фрагментом вокруг `q` и `limit=10`, `get_events` без `source`/`created_at` и `limit=20`; `compact=false` возвращает полные данные.
@@ -51,15 +52,18 @@
 
 ## Проверки
 
-- `uv run pytest -q`: 49 passed (после Task 11).
+- `uv run pytest -q`: 62 passed (после Task 11).
 - `tests/test_scenarios.py` прогнан 15 раз подряд после фиксов — 0 падений.
 - Живая приёмка v1 на `vpn-admin`: HTTP-сценарии 2 и 3 — 15/15 PASS; MCP-сценарии 1 и 3 — 34/34 PASS; `https://memory.demyanovskiy.ru/healthz` → 200.
 - Живая проверка v1.1 на `vpn-admin`: HTTP и MCP `sync` (создание/повтор/unchanged/existing), компактные ответы, `updated_since`, события через `relmar-monitor` — PASS.
 - После очистки тестовых записей: `clients=4`, `memories=0`, `events=0`, FTS integrity-check ok, `user_version=2`.
+- После деплоя Task 11: `clients=5` (добавлен `chatgpt`), `memories=0`, `events=0`, `user_version=3`, `https://memory.demyanovskiy.ru/healthz` → 200.
+- Живая OAuth-проверка на `vpn-admin`: discovery 200, `/mcp` без токена 401 с `resource_metadata`, DCR 201, authorize form 200 и submit 302, token 200, refresh 200, MCP `tools/list` отдаёт 6 инструментов.
 - Ручной бэкап через CLI создан и открывается; cron-запуск в 04:00 не дожидались.
 
 ## Что осталось
 
+- Пользователю: подключить ChatGPT по OAuth (`chatgpt.com/plugins` → Add custom MCP server → `https://memory.demyanovskiy.ru/mcp` → OAuth) с паролем владельца; перенести пароль в менеджер паролей и удалить локальный файл.
 - Перезапустить OpenCode (чтобы подхватить пользовательский `MEMORY_TOKEN` и сбросить кэш статуса MCP) и убедиться, что `memory` в `/mcps` / `opencode mcp list` стал connected.
 - Удалить старый GitHub-репозиторий `EnterGodMode23/default-project` после выдачи scope `delete_repo` (или вручную в веб-интерфейсе).
 - Локальный Docker недоступен — сборка образа проверялась только на `vpn-admin`.
