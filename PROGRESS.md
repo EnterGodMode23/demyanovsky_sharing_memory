@@ -10,6 +10,7 @@
   - `POST /v1/sync` и MCP `sync`: пакетный upsert памяти по `(area, key)` (статусы `created`/`updated`/`unchanged`, без поднятия `updated_at` при совпадении) и событий по `idempotency_key` (`created`/`existing`); лимиты 200/500, атомарная валидация и проверка прав до записи.
   - Схема БД v2: `memories.key`, уникальный индекс `(area, key)`; миграция v1→v2 в `init_db`.
   - Спека: `docs/superpowers/specs/2026-12-23-mcp-token-efficiency-design.md`; тесты: `tests/test_sync.py` и обновления существующих (34 passed).
+  - Живой деплой v1.1 на `vpn-admin` (коммит `31a1f42`): бэкап `memory-20261223-001045.db`, образ пересобран, контейнер healthy, схема v2 (`user_version=2`, 4 клиента); HTTPS-проверки HTTP/MCP sync, compact и `updated_since` для памяти и событий — PASS; тестовые записи удалены (`memories=0`, `events=0`, FTS integrity ok).
 
 - Task 1–4: каркас, SQLite-схема (FTS5 trigram), ключи/scopes (`app/auth.py`), сервис памяти и событий (`app/service.py`), HTTP API `/v1/*` + `/healthz` (`app/api.py`, `app/main.py`, `app/schemas.py`).
 - Task 5 (коммит `9498cd3`): MCP Streamable HTTP `/mcp` (`app/mcp_server.py`) с пятью инструментами; HTTP-middleware на `/mcp` проверяет Bearer и отдаёт 401 в общем конверте ошибок; DNS-rebinding защита выключена для работы за Caddy.
@@ -42,19 +43,20 @@
 
 ## Проверки
 
-- `uv run pytest -q`: 28 passed.
+- `uv run pytest -q`: 34 passed.
 - `tests/test_scenarios.py` прогнан 15 раз подряд после фиксов — 0 падений.
-- Живая приёмка на `vpn-admin`: HTTP-сценарии 2 и 3 — 15/15 PASS; MCP-сценарии 1 и 3 — 34/34 PASS; `https://memory.demyanovskiy.ru/healthz` → 200.
-- После очистки тестовых записей: `clients=4`, `memories=0`, `events=0`, FTS integrity-check ok.
+- Живая приёмка v1 на `vpn-admin`: HTTP-сценарии 2 и 3 — 15/15 PASS; MCP-сценарии 1 и 3 — 34/34 PASS; `https://memory.demyanovskiy.ru/healthz` → 200.
+- Живая проверка v1.1 на `vpn-admin`: HTTP и MCP `sync` (создание/повтор/unchanged/existing), компактные ответы, `updated_since`, события через `relmar-monitor` — PASS.
+- После очистки тестовых записей: `clients=4`, `memories=0`, `events=0`, FTS integrity-check ok, `user_version=2`.
 - Ручной бэкап через CLI создан и открывается; cron-запуск в 04:00 не дожидались.
 
 ## Что осталось
 
 - Перезапустить OpenCode (чтобы подхватить пользовательский `MEMORY_TOKEN` и сбросить кэш статуса MCP) и убедиться, что `memory` в `/mcps` / `opencode mcp list` стал connected.
-- Завершить ветку `feature/personal-memory` (`finishing-a-development-branch`); push и публикация — только с согласия пользователя.
+- Удалить старый GitHub-репозиторий `EnterGodMode23/default-project` после выдачи scope `delete_repo` (или вручную в веб-интерфейсе).
 - Локальный Docker недоступен — сборка образа проверялась только на `vpn-admin`.
 - Codex на машине не установлен — его конфиг остаётся в README.
 
 ## С какого места продолжать
 
-Task 9 завершён и закоммичен. Осталось перезапустить OpenCode и проверить подключение `memory`, затем смержить ветку по навыку `finishing-a-development-branch`.
+Код v1.1 закоммичен и запушен в `main` (`31a1f42`), задеплоен и проверен на `vpn-admin`. Осталось перезапустить OpenCode и проверить подключение `memory`; старый репозиторий удалить после `gh auth refresh -h github.com -s delete_repo`.
