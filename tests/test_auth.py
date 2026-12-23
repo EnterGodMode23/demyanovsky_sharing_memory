@@ -65,3 +65,65 @@ def test_create_client_validation_and_revoke(conn):
         auth.authenticate(conn, f"Bearer {phone_token}")
     assert e.value.status == 401
     assert auth.authenticate(conn, f"Bearer {relmar_token}").name == "relmar-monitor"
+
+
+def test_password_hash_and_fingerprint(monkeypatch):
+    encoded = auth.hash_password("s3cret-owner")
+    assert encoded.startswith("pbkdf2_sha256$600000$")
+    assert auth.verify_password("s3cret-owner", encoded)
+    assert not auth.verify_password("wrong", encoded)
+    assert not auth.verify_password("x", "garbage")
+    monkeypatch.delenv("MEMORY_OAUTH_PASSWORD_HASH", raising=False)
+    assert auth.password_fingerprint() is None
+    monkeypatch.setenv("MEMORY_OAUTH_PASSWORD_HASH", encoded)
+    fp = auth.password_fingerprint()
+    assert fp and len(fp) == 16
+    monkeypatch.setenv("MEMORY_OAUTH_PASSWORD_HASH", auth.hash_password("other"))
+    assert auth.password_fingerprint() != fp
+
+
+def test_create_oauth_client(conn):
+    auth.create_oauth_client(conn, "chatgpt", {"memory_read": ["*"], "memory_write": ["*"]})
+    row = conn.execute("SELECT key_hash, scopes FROM clients WHERE name='chatgpt'").fetchone()
+    assert row["key_hash"].startswith("oauth-disabled:")
+    with pytest.raises(AppError):
+        auth.create_oauth_client(conn, "chatgpt", {"memory_read": ["*"]})
+    with pytest.raises(AppError):
+        auth.create_oauth_client(conn, "bad", {"root": ["*"]})
+
+
+def test_authenticate_oauth_access_token(conn, monkeypatch):
+    monkeypatch.setenv("MEMORY_OAUTH_PASSWORD_HASH", auth.hash_password("pw"))
+    auth.create_oauth_client(conn, "chatgpt", {"memory_read": ["*"]})
+    conn.execute(
+        "INSERT INTO oauth_clients(client_id, client_name, name, redirect_uris, created_at) "
+        "VALUES ('oc_t', 'chatgpt', 'ChatGPT', '[]', '2026-01-01T00:00:00.000000Z')"
+    )
+    fp = auth.password_fingerprint()
+    conn.execute(
+        "INSERT INTO oauth_tokens(token_hash, oauth_client_id, client_name, kind, password_fingerprint, expires_at, created_at) "
+        "VALUES (?, 'oc_t', 'chatgpt', 'access', ?, '2999-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z')",
+        (auth.hash_token("mem_oa_test"), fp),
+    )
+    c = auth.authenticate(conn, "Bearer mem_oa_test")
+    assert c.name == "chatgpt" and c.scopes == {"memory_read": ["*"]}
+    # refresh-токен, чужая соль/пароль, истёкший токен и отсутствие env не проходят
+    conn.execute("UPDATE oauth_tokens SET kind='refresh'")
+    with pytest.raises(AppError) as e:
+        auth.authenticate(conn, "Bearer mem_oa_test")
+    assert e.value.status == 401
+    conn.execute("UPDATE oauth_tokens SET kind='access', expires_at='2000-01-01T00:00:00.000000Z'")
+    with pytest.raises(AppError):
+        auth.authenticate(conn, "Bearer mem_oa_test")
+    conn.execute("UPDATE oauth_tokens SET expires_at='2999-01-01T00:00:00.000000Z'")
+    monkeypatch.setenv("MEMORY_OAUTH_PASSWORD_HASH", auth.hash_password("new"))
+    with pytest.raises(AppError):
+        auth.authenticate(conn, "Bearer mem_oa_test")
+    monkeypatch.delenv("MEMORY_OAUTH_PASSWORD_HASH")
+    with pytest.raises(AppError):
+        auth.authenticate(conn, "Bearer mem_oa_test")
+    monkeypatch.setenv("MEMORY_OAUTH_PASSWORD_HASH", auth.hash_password("pw"))
+    auth.revoke_client(conn, "chatgpt")
+    assert conn.execute("SELECT COUNT(*) FROM oauth_tokens").fetchone()[0] == 0
+    with pytest.raises(AppError):
+        auth.authenticate(conn, "Bearer mem_oa_test")
