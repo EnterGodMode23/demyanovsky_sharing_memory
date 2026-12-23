@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Iterator
 
 DEFAULT_DB_PATH = "/data/memory.db"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE clients (
@@ -69,6 +69,42 @@ ALTER TABLE memories ADD COLUMN key TEXT;
 CREATE UNIQUE INDEX memories_area_key ON memories(area, key);
 """
 
+MIGRATION_3 = """
+CREATE TABLE oauth_clients (
+    client_id TEXT PRIMARY KEY,
+    client_name TEXT NOT NULL REFERENCES clients(name) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    redirect_uris TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE oauth_codes (
+    code_hash TEXT PRIMARY KEY,
+    oauth_client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+    client_name TEXT NOT NULL REFERENCES clients(name) ON DELETE CASCADE,
+    redirect_uri TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    resource TEXT,
+    password_fingerprint TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+);
+
+CREATE TABLE oauth_tokens (
+    token_hash TEXT PRIMARY KEY,
+    oauth_client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+    client_name TEXT NOT NULL REFERENCES clients(name) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('access', 'refresh')),
+    password_fingerprint TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX oauth_tokens_client_name ON oauth_tokens(client_name);
+"""
+
+SCHEMA = SCHEMA + MIGRATION_3
+
 
 @contextmanager
 def open_db(path) -> Iterator[sqlite3.Connection]:
@@ -99,6 +135,10 @@ def init_db(path) -> None:
         if version == 0:
             conn.executescript(SCHEMA + f"\nPRAGMA user_version = {SCHEMA_VERSION};")
         elif version == 1:
-            conn.executescript(MIGRATION_2 + f"\nPRAGMA user_version = {SCHEMA_VERSION};")
+            conn.executescript(
+                MIGRATION_2 + MIGRATION_3 + f"\nPRAGMA user_version = {SCHEMA_VERSION};"
+            )
+        elif version == 2:
+            conn.executescript(MIGRATION_3 + f"\nPRAGMA user_version = {SCHEMA_VERSION};")
     finally:
         conn.close()
