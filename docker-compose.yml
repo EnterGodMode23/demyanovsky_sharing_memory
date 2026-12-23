@@ -6,6 +6,9 @@ services:
     environment:
       MEMORY_DB: /data/memory.db
       MEMORY_BACKUP_DIR: /data/backups
+      MEMORY_PUBLIC_URL: https://memory.demyanovskiy.ru
+    env_file:
+      - /opt/memory/oauth.env
     volumes:
       - /opt/memory/data:/data
       - /opt/memory/backups:/data/backups

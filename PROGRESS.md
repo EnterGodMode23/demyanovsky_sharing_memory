@@ -1,8 +1,16 @@
 # PROGRESS — сервер персональной памяти
 
-Обновлено: 2026-12-23. Ветка `main`. Task 9 выполнен; добавлена оптимизация MCP v1.1 (Task 10).
+Обновлено: 2026-12-23. Ветка `main`. Task 9 выполнен; добавлены оптимизация MCP v1.1 (Task 10) и OAuth 2.1 для ChatGPT (Task 11).
 
 ## Что реализовано
+
+- Task 11 (OAuth 2.1 для ChatGPT):
+  - статические Bearer-ключи для OpenCode/Codex/телефона/скриптов сохранены; для ChatGPT добавлен встроенный OAuth 2.1 (один владелец, пароль в PBKDF2-хеше `MEMORY_OAUTH_PASSWORD_HASH`, PKCE S256, DCR только с redirect URI на `chatgpt.com`, клиент памяти `chatgpt`);
+  - discovery `/.well-known/oauth-protected-resource` и `/.well-known/oauth-authorization-server`, `POST /oauth/register`, `GET/POST /oauth/authorize`, `POST /oauth/token` (authorization_code + refresh_token с ротацией); `WWW-Authenticate` с `resource_metadata` на 401 для `/mcp`;
+  - схема БД v3: таблицы `oauth_clients`, `oauth_codes`, `oauth_tokens` с каскадным удалением при `revoke-key`; в БД только SHA-256 хеши кодов/токенов; смена/удаление `MEMORY_OAUTH_PASSWORD_HASH` инвалидирует все OAuth-сессии;
+  - CLI: `hash-password`, `create-oauth-client`; OAuth access-токены принимаются в `auth.authenticate`, поэтому `/v1/*` и MCP работают с `source="chatgpt"` и обычными проверками `scopes`;
+  - спека `docs/superpowers/specs/2026-12-23-mcp-oauth-chatgpt-design.md`, план `docs/superpowers/plans/2026-12-23-mcp-oauth-chatgpt.md`, тесты `tests/test_oauth.py` и обновления существующих (49 passed);
+  - деплой и живая проверка на `vpn-admin`: ожидают выполнения.
 
 - Task 10 (экономия токенов MCP):
   - MCP-ответы по умолчанию компактные: `save_memory`/`update_memory` без эха `text`, `add_event` без эха `data` (с `created`), `search_memory` режет текст до 400 символов с фрагментом вокруг `q` и `limit=10`, `get_events` без `source`/`created_at` и `limit=20`; `compact=false` возвращает полные данные.
@@ -43,7 +51,7 @@
 
 ## Проверки
 
-- `uv run pytest -q`: 34 passed.
+- `uv run pytest -q`: 49 passed (после Task 11).
 - `tests/test_scenarios.py` прогнан 15 раз подряд после фиксов — 0 падений.
 - Живая приёмка v1 на `vpn-admin`: HTTP-сценарии 2 и 3 — 15/15 PASS; MCP-сценарии 1 и 3 — 34/34 PASS; `https://memory.demyanovskiy.ru/healthz` → 200.
 - Живая проверка v1.1 на `vpn-admin`: HTTP и MCP `sync` (создание/повтор/unchanged/existing), компактные ответы, `updated_since`, события через `relmar-monitor` — PASS.

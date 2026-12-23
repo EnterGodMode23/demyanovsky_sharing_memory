@@ -1,7 +1,7 @@
 # Сервис личной памяти
 
 Один процесс FastAPI + SQLite: HTTP API `/v1/*`, MCP Streamable HTTP `/mcp` и `/healthz`.
-Полная спецификация — `docs/superpowers/specs/2026-12-21-personal-memory-design.md`; экономия токенов MCP и sync — `docs/superpowers/specs/2026-12-23-mcp-token-efficiency-design.md`.
+Полная спецификация — `docs/superpowers/specs/2026-12-21-personal-memory-design.md`; экономия токенов MCP и sync — `docs/superpowers/specs/2026-12-23-mcp-token-efficiency-design.md`; OAuth 2.1 для ChatGPT — `docs/superpowers/specs/2026-12-23-mcp-oauth-chatgpt-design.md`.
 
 ## Локально
 
@@ -75,6 +75,41 @@ docker exec memory python -m app.cli create-key --name relmar-monitor --scopes '
 docker exec memory python -m app.cli list-keys
 ```
 
+Эти статические ключи продолжают работать как раньше: OpenCode, Codex, телефон и скрипты используют их. ChatGPT произвольные Bearer-ключи не отправляет, для него ниже отдельный OAuth.
+
+### OAuth для ChatGPT
+
+OpenCode, Codex, телефон и скрипты остаются на статических ключах. ChatGPT подключается по OAuth 2.1: один владелец, PKCE S256, динамическая регистрация клиента с redirect URI только на `chatgpt.com` и отдельный клиент памяти `chatgpt`. Схема БД — v3; добавлены таблицы `oauth_clients`, `oauth_codes`, `oauth_tokens`, старые БД v1/v2 мигрируют автоматически при старте. В БД хранятся только SHA-256 хеши кодов и токенов, пароль владельца — только в виде PBKDF2-хеша в окружении контейнера.
+
+На сервере нужны `MEMORY_PUBLIC_URL` (по умолчанию `https://memory.demyanovskiy.ru`) и `MEMORY_OAUTH_PASSWORD_HASH` в `/opt/memory/oauth.env` (`chmod 600`), подключённом через `env_file` в `docker-compose.yml`. Первичная настройка:
+
+```bash
+# пароль владельца генерируется на сервере и остаётся только у владельца
+openssl rand -base64 32 > /opt/memory/oauth-password.txt
+chmod 600 /opt/memory/oauth-password.txt
+# если oauth.env ещё нет, создайте пустой файл перед первым docker compose up -d
+: > /opt/memory/oauth.env && chmod 600 /opt/memory/oauth.env
+cd /opt/memory && docker compose build && docker compose up -d
+# хеш пароля без вывода пароля в чат/логи
+docker exec -i memory python -m app.cli hash-password < /opt/memory/oauth-password.txt > /tmp/oauth.hash
+printf 'MEMORY_OAUTH_PASSWORD_HASH=%s\n' "$(cat /tmp/oauth.hash)" > /opt/memory/oauth.env
+chmod 600 /opt/memory/oauth.env
+rm -f /tmp/oauth.hash
+cd /opt/memory && docker compose up -d
+# клиент памяти chatgpt (без статического токена); права можно сузить
+docker exec memory python -m app.cli create-oauth-client --name chatgpt \
+  --scopes '{"memory_read":["*"],"memory_write":["*"],"events_read":["*"]}'
+```
+
+Подключение в ChatGPT (веб и мобильное приложение):
+
+1. `chatgpt.com/plugins` → **+** → **Add custom MCP server**.
+2. Server URL: `https://memory.demyanovskiy.ru/mcp`.
+3. Authentication: **OAuth** → создать/подключить плагин.
+4. При первом обращении ввести пароль владельца из `/opt/memory/oauth-password.txt` (сохраните его в менеджер паролей).
+
+Отзыв доступа: `docker exec memory python -m app.cli revoke-key --name chatgpt` (каскадно удаляет OAuth-токены, коды и регистрации ChatGPT). Смена или удаление `MEMORY_OAUTH_PASSWORD_HASH` сразу инвалидирует все OAuth-коды и токены, не затрагивая статические ключи. Access-токен живёт 1 час, refresh-токен — 30 дней с ротацией при каждом обновлении.
+
 ### Бэкапы
 
 Cron на хосте (`/etc/cron.d/memory-backup`):
@@ -108,7 +143,7 @@ Cron на хосте (`/etc/cron.d/memory-backup`):
 
 ## MCP
 
-`POST/GET/DELETE https://memory.demyanovskiy.ru/mcp` — Streamable HTTP, stateless, тот же Bearer-ключ (без ключа — 401). Инструменты: `save_memory(text, area, type, source?)`, `search_memory(q?, area?, type?, updated_since?, limit?, offset?, compact?)`, `update_memory(id, text?, area?, type?)`, `add_event(project, type, data, occurred_at?, idempotency_key?)`, `get_events(project, type?, from?, to?, limit?, offset?, compact?)`, `sync(memories?, events?)`. Ответы MCP по умолчанию компактные: `save_memory`/`update_memory` не возвращают `text`, `add_event` не возвращает `data` (есть `created`), `search_memory` режет текст до 400 символов (`compact=false` — полные записи, `limit` по умолчанию 10), `get_events` без `source`/`created_at` (`compact=false` — полные, `limit` по умолчанию 20). Ошибки прав/валидации — `isError: true`.
+`POST/GET/DELETE https://memory.demyanovskiy.ru/mcp` — Streamable HTTP, stateless, принимает статические Bearer-ключи и OAuth access-токены ChatGPT; без валидного токена — 401 с `WWW-Authenticate: Bearer resource_metadata="https://memory.demyanovskiy.ru/.well-known/oauth-protected-resource"`. OAuth discovery: `/.well-known/oauth-protected-resource` и `/.well-known/oauth-authorization-server`; регистрация клиента `POST /oauth/register`, вход `GET/POST /oauth/authorize`, токены `POST /oauth/token`. Инструменты: `save_memory(text, area, type, source?)`, `search_memory(q?, area?, type?, updated_since?, limit?, offset?, compact?)`, `update_memory(id, text?, area?, type?)`, `add_event(project, type, data, occurred_at?, idempotency_key?)`, `get_events(project, type?, from?, to?, limit?, offset?, compact?)`, `sync(memories?, events?)`. Ответы MCP по умолчанию компактные: `save_memory`/`update_memory` не возвращают `text`, `add_event` не возвращает `data` (есть `created`), `search_memory` режет текст до 400 символов (`compact=false` — полные записи, `limit` по умолчанию 10), `get_events` без `source`/`created_at` (`compact=false` — полные, `limit` по умолчанию 20). Ошибки прав/валидации — `isError: true`.
 
 ### OpenCode V2
 
