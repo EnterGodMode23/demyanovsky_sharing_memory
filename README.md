@@ -1,7 +1,7 @@
 # Сервис личной памяти
 
 Один процесс FastAPI + SQLite: HTTP API `/v1/*`, MCP Streamable HTTP `/mcp` и `/healthz`.
-Полная спецификация — `docs/superpowers/specs/2026-12-21-personal-memory-design.md`.
+Полная спецификация — `docs/superpowers/specs/2026-12-21-personal-memory-design.md`; экономия токенов MCP и sync — `docs/superpowers/specs/2026-12-23-mcp-token-efficiency-design.md`.
 
 ## Локально
 
@@ -94,19 +94,21 @@ Cron на хосте (`/etc/cron.d/memory-backup`):
 | Операция | Запрос | Ответ |
 | --- | --- | --- |
 | Сохранить память | `POST /v1/memories` `{text, area, type, source?}` | 201, запись |
-| Найти память | `GET /v1/memories?q=&area=&type=&limit=&offset=` | 200, `{items, limit, offset}` |
+| Найти память | `GET /v1/memories?q=&area=&type=&updated_since=&limit=&offset=&compact=` | 200, `{items, limit, offset}` |
 | Обновить память | `PATCH /v1/memories/{id}` `{text?, area?, type?}` | 200, запись |
 | Добавить событие | `POST /v1/events` `{project, type, data, occurred_at?, idempotency_key?}` | 201 новое / 200 повтор по ключу |
-| Получить события | `GET /v1/events?project=&type=&from=&to=&limit=&offset=` | 200, `{items, limit, offset}` |
+| Получить события | `GET /v1/events?project=&type=&from=&to=&limit=&offset=&compact=` | 200, `{items, limit, offset}` |
+| Пакетный sync | `POST /v1/sync` `{memories?: [...], events?: [...]}` | 200, `{memories: [{key,id,status}], events: [{id,status,idempotency_key?}]}` |
 | Здоровье | `GET /healthz` (без ключа) | 200, `{"status":"ok"}` |
 
-- Память: `type` ∈ `fact` / `decision` / `note`; `q` — буквальная подстрока (FTS5 trigram, для запросов < 3 символов — `LIKE`); без `q` — свежие сверху; `limit` 1..100 (по умолчанию 20).
-- События: `data` — JSON-объект; `from` включительно, `to` исключительно; сортировка `occurred_at ASC, id ASC`; `limit` 1..500 (по умолчанию 100); повтор `idempotency_key` в проекте возвращает первое событие.
+- Память: `type` ∈ `fact` / `decision` / `note`; `q` — буквальная подстрока (FTS5 trigram, для запросов < 3 символов — `LIKE`); без `q` — свежие сверху; `limit` 1..100 (по умолчанию 20). `updated_since` — строгий фильтр `updated_at >`, при отсутствии `q` сортировка по возрастанию для инкрементального чтения. `compact=true` убирает `source`/`created_at`, оставляет `key` при наличии и режет текст до 400 символов (`truncated: true`).
+- События: `data` — JSON-объект; `from` включительно, `to` исключительно; сортировка `occurred_at ASC, id ASC`; `limit` 1..500 (по умолчанию 100); повтор `idempotency_key` в проекте возвращает первое событие. `compact=true` убирает `source` и `created_at`.
+- Sync: память upsert по `(area, key)` (ключ `[A-Za-z0-9._:-]{1,128}`), статусы `created`/`updated`/`unchanged`; событие идемпотентно по `idempotency_key`, статусы `created`/`existing`; до 200 памяти и 500 событий за запрос; ошибка любого элемента отклоняет весь батч, права проверяются по `area`/`project`.
 - Время — ISO 8601 с часовым поясом, хранится и возвращается в UTC (`YYYY-MM-DDTHH:MM:SS.ffffffZ`).
 
 ## MCP
 
-`POST/GET/DELETE https://memory.demyanovskiy.ru/mcp` — Streamable HTTP, stateless, тот же Bearer-ключ (без ключа — 401). Инструменты: `save_memory(text, area, type, source?)`, `search_memory(q?, area?, type?, limit?, offset?)`, `update_memory(id, text?, area?, type?)`, `add_event(project, type, data, occurred_at?, idempotency_key?)`, `get_events(project, type?, from?, to?, limit?, offset?)`. Результат — JSON с теми же структурами, что в HTTP API; ошибки прав/валидации — `isError: true`.
+`POST/GET/DELETE https://memory.demyanovskiy.ru/mcp` — Streamable HTTP, stateless, тот же Bearer-ключ (без ключа — 401). Инструменты: `save_memory(text, area, type, source?)`, `search_memory(q?, area?, type?, updated_since?, limit?, offset?, compact?)`, `update_memory(id, text?, area?, type?)`, `add_event(project, type, data, occurred_at?, idempotency_key?)`, `get_events(project, type?, from?, to?, limit?, offset?, compact?)`, `sync(memories?, events?)`. Ответы MCP по умолчанию компактные: `save_memory`/`update_memory` не возвращают `text`, `add_event` не возвращает `data` (есть `created`), `search_memory` режет текст до 400 символов (`compact=false` — полные записи, `limit` по умолчанию 10), `get_events` без `source`/`created_at` (`compact=false` — полные, `limit` по умолчанию 20). Ошибки прав/валидации — `isError: true`.
 
 ### OpenCode V2
 

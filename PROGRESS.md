@@ -1,8 +1,15 @@
 # PROGRESS — сервер персональной памяти
 
-Обновлено: 2026-12-23. Ветка `feature/personal-memory`. Task 9 выполнен.
+Обновлено: 2026-12-23. Ветка `main`. Task 9 выполнен; добавлена оптимизация MCP v1.1 (Task 10).
 
 ## Что реализовано
+
+- Task 10 (экономия токенов MCP):
+  - MCP-ответы по умолчанию компактные: `save_memory`/`update_memory` без эха `text`, `add_event` без эха `data` (с `created`), `search_memory` режет текст до 400 символов с фрагментом вокруг `q` и `limit=10`, `get_events` без `source`/`created_at` и `limit=20`; `compact=false` возвращает полные данные.
+  - `updated_since` (строгое `updated_at >`) для памяти в HTTP и MCP; без `q` сортировка по возрастанию для инкрементального чтения.
+  - `POST /v1/sync` и MCP `sync`: пакетный upsert памяти по `(area, key)` (статусы `created`/`updated`/`unchanged`, без поднятия `updated_at` при совпадении) и событий по `idempotency_key` (`created`/`existing`); лимиты 200/500, атомарная валидация и проверка прав до записи.
+  - Схема БД v2: `memories.key`, уникальный индекс `(area, key)`; миграция v1→v2 в `init_db`.
+  - Спека: `docs/superpowers/specs/2026-12-23-mcp-token-efficiency-design.md`; тесты: `tests/test_sync.py` и обновления существующих (34 passed).
 
 - Task 1–4: каркас, SQLite-схема (FTS5 trigram), ключи/scopes (`app/auth.py`), сервис памяти и событий (`app/service.py`), HTTP API `/v1/*` + `/healthz` (`app/api.py`, `app/main.py`, `app/schemas.py`).
 - Task 5 (коммит `9498cd3`): MCP Streamable HTTP `/mcp` (`app/mcp_server.py`) с пятью инструментами; HTTP-middleware на `/mcp` проверяет Bearer и отдаёт 401 в общем конверте ошибок; DNS-rebinding защита выключена для работы за Caddy.

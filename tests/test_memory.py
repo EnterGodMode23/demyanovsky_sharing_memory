@@ -38,8 +38,8 @@ def ids(result):
 def test_save_memory_defaults_and_permissions(path):
     opencode = client_for(path, "opencode", ALL)
     m = save(path, opencode, "сервер памяти живёт на vpn-admin", "infra", "fact")
-    assert set(m) == {"id", "text", "area", "type", "source", "created_at", "updated_at"}
-    assert m["id"] == 1 and m["source"] == "opencode"
+    assert set(m) == {"id", "key", "text", "area", "type", "source", "created_at", "updated_at"}
+    assert m["id"] == 1 and m["source"] == "opencode" and m["key"] is None
     assert m["created_at"] == m["updated_at"]
     assert m["created_at"].endswith("Z")
 
@@ -115,6 +115,37 @@ def test_search_filters_scope_and_pagination(path):
         with pytest.raises(AppError) as e:
             search(path, phone, **kw)
         assert e.value.status == 403
+
+
+def test_search_updated_since_and_compact(path):
+    opencode = client_for(path, "opencode", ALL)
+    m1 = save(path, opencode, "первая", "infra", "fact")
+    m2 = save(path, opencode, "вторая", "infra", "fact")
+    long_text = "a" * 600 + " сервер памяти " + "b" * 300
+    m3 = save(path, opencode, long_text, "infra", "fact")
+    with db.open_db(path) as conn:
+        conn.execute("UPDATE memories SET updated_at='2026-01-01T00:00:00.000000Z' WHERE id=?", (m1["id"],))
+        conn.execute("UPDATE memories SET updated_at='2026-01-02T00:00:00.000000Z' WHERE id=?", (m2["id"],))
+        conn.execute("UPDATE memories SET updated_at='2026-01-03T00:00:00.000000Z' WHERE id=?", (m3["id"],))
+
+    boundary = "2026-01-01T00:00:00.000000Z"
+    res = search(path, opencode, updated_since=boundary)
+    assert ids(res) == [m2["id"], m3["id"]]
+    assert ids(search(path, opencode, updated_since="2026-01-02T00:00:00.000000Z")) == [m3["id"]]
+    assert ids(search(path, opencode, updated_since="2026-01-03T00:00:00.000000Z")) == []
+    assert ids(search(path, opencode, q="вторая", updated_since=boundary)) == [m2["id"]]
+    with pytest.raises(AppError) as e:
+        search(path, opencode, updated_since="2026-01-01T00:00:00")
+    assert e.value.status == 422
+
+    compact = search(path, opencode, q="сервер памяти", compact=True)
+    item = compact["items"][0]
+    assert set(item) == {"id", "area", "type", "text", "updated_at", "truncated"}
+    assert item["id"] == m3["id"] and item["truncated"] is True
+    assert "сервер памяти" in item["text"] and len(item["text"]) <= 402
+    short = search(path, opencode, area="infra", q="первая", compact=True)["items"][0]
+    assert short["text"] == "первая" and "truncated" not in short and "source" not in short
+    assert len(search(path, opencode, area="infra", compact=False)["items"]) == 3
 
 
 def test_update_memory_changes_fields_and_fts(path):

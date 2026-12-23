@@ -93,6 +93,9 @@ def test_get_events_range_order_and_scope(path):
     page = get(path, agent, project="relmar", limit=1, offset=1)
     assert [e["id"] for e in page["items"]] == [1] and page["limit"] == 1 and page["offset"] == 1
 
+    compact = get(path, agent, project="relmar", compact=True)
+    assert set(compact["items"][0]) == {"id", "project", "type", "occurred_at", "data"}
+
     for bad in ({"limit": 0}, {"limit": 501}, {"offset": -1}):
         with pytest.raises(AppError) as e:
             get(path, agent, project="relmar", **bad)

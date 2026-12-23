@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 
 from app import auth, db, service
 from app.errors import AppError
-from app.schemas import EventCreate, MemoryCreate, MemoryUpdate
+from app.schemas import EventCreate, MemoryCreate, MemoryUpdate, SyncRequest
 
 router = APIRouter(prefix="/v1")
 
@@ -35,13 +35,23 @@ def list_memories(
     q: str | None = None,
     area: str | None = None,
     type: str | None = None,
+    updated_since: str | None = None,
     limit: int = 20,
     offset: int = 0,
+    compact: bool = False,
     client: auth.Client = Depends(get_client),
     conn=Depends(get_conn),
 ):
     return service.search_memory(
-        conn, client, q=q, area=area, type=type, limit=limit, offset=offset
+        conn,
+        client,
+        q=q,
+        area=area,
+        type=type,
+        updated_since=updated_since,
+        limit=limit,
+        offset=offset,
+        compact=compact,
     )
 
 
@@ -90,9 +100,34 @@ def list_events(
     to: str | None = None,
     limit: int = 100,
     offset: int = 0,
+    compact: bool = False,
     client: auth.Client = Depends(get_client),
     conn=Depends(get_conn),
 ):
     return service.get_events(
-        conn, client, project=project, type=type, from_=from_, to=to, limit=limit, offset=offset
+        conn,
+        client,
+        project=project,
+        type=type,
+        from_=from_,
+        to=to,
+        limit=limit,
+        offset=offset,
+        compact=compact,
     )
+
+
+@router.post("/sync")
+def sync_batch(
+    body: SyncRequest,
+    client: auth.Client = Depends(get_client),
+    conn=Depends(get_conn),
+):
+    result = service.sync_batch(
+        conn,
+        client,
+        memories=[memory.model_dump() for memory in body.memories],
+        events=[event.model_dump() for event in body.events],
+    )
+    conn.commit()
+    return result

@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Iterator
 
 DEFAULT_DB_PATH = "/data/memory.db"
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE clients (
@@ -16,6 +17,7 @@ CREATE TABLE clients (
 
 CREATE TABLE memories (
     id INTEGER PRIMARY KEY,
+    key TEXT,
     text TEXT NOT NULL,
     area TEXT NOT NULL,
     type TEXT NOT NULL CHECK (type IN ('fact', 'decision', 'note')),
@@ -25,6 +27,7 @@ CREATE TABLE memories (
 );
 
 CREATE INDEX memories_area_type ON memories(area, type);
+CREATE UNIQUE INDEX memories_area_key ON memories(area, key);
 
 CREATE VIRTUAL TABLE memories_fts USING fts5(
     text,
@@ -61,6 +64,11 @@ CREATE INDEX events_project_time ON events(project, occurred_at);
 CREATE UNIQUE INDEX events_project_idem ON events(project, idempotency_key);
 """
 
+MIGRATION_2 = """
+ALTER TABLE memories ADD COLUMN key TEXT;
+CREATE UNIQUE INDEX memories_area_key ON memories(area, key);
+"""
+
 
 @contextmanager
 def open_db(path) -> Iterator[sqlite3.Connection]:
@@ -86,7 +94,11 @@ def init_db(path) -> None:
     try:
         conn.execute("PRAGMA journal_mode = WAL")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(f"database schema version {version} is newer than supported {SCHEMA_VERSION}")
         if version == 0:
-            conn.executescript(SCHEMA + "\nPRAGMA user_version = 1;")
+            conn.executescript(SCHEMA + f"\nPRAGMA user_version = {SCHEMA_VERSION};")
+        elif version == 1:
+            conn.executescript(MIGRATION_2 + f"\nPRAGMA user_version = {SCHEMA_VERSION};")
     finally:
         conn.close()

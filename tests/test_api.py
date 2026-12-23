@@ -61,7 +61,7 @@ def test_memory_endpoints(api):
     assert r.status_code == 201
     memory = r.json()
     assert memory["source"] == "opencode" and memory["area"] == "relmar"
-    assert set(memory) == {"id", "text", "area", "type", "source", "created_at", "updated_at"}
+    assert set(memory) == {"id", "key", "text", "area", "type", "source", "created_at", "updated_at"}
     mid = memory["id"]
 
     r = c.get("/v1/memories", params={"q": "решение"}, headers=api.headers["codex"])

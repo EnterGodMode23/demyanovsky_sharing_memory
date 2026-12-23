@@ -1,3 +1,5 @@
+import sqlite3
+
 from app import db
 
 
@@ -5,10 +7,43 @@ def test_init_db_creates_schema_and_version(tmp_path):
     path = tmp_path / "t.db"
     db.init_db(path)
     with db.open_db(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"clients", "memories", "memories_fts", "events"} <= tables
         db.init_db(path)  # повторный вызов идемпотентен
+
+
+def test_init_db_migrates_v1_to_v2(tmp_path):
+    path = tmp_path / "t.db"
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE memories (
+                id INTEGER PRIMARY KEY,
+                text TEXT NOT NULL,
+                area TEXT NOT NULL,
+                type TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO memories(id, text, area, type, source, created_at, updated_at)
+            VALUES (1, 'старая запись', 'infra', 'fact', 't', '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z');
+            PRAGMA user_version = 1;
+            """
+        )
+    finally:
+        conn.close()
+    db.init_db(path)
+    with db.open_db(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(memories)")}
+        assert "key" in columns
+        row = conn.execute("SELECT id, text, key FROM memories WHERE id = 1").fetchone()
+        assert dict(row) == {"id": 1, "text": "старая запись", "key": None}
+        indexes = {r[1] for r in conn.execute("PRAGMA index_list(memories)")}
+        assert "memories_area_key" in indexes
 
 
 def test_fts_triggers_stay_in_sync(tmp_path):
