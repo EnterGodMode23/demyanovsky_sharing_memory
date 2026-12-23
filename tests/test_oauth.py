@@ -416,10 +416,9 @@ def test_code_and_refresh_single_use_under_concurrency(live_server, monkeypatch)
         "code_verifier": v,
     }
     with ThreadPoolExecutor(max_workers=2) as pool:
-        statuses = sorted(
-            r.status_code for r in pool.map(lambda _: _token(base_url, data), range(2))
-        )
-    assert statuses == [200, 400]
+        responses = list(pool.map(lambda _: _token(base_url, data), range(2)))
+    assert sorted(r.status_code for r in responses) == [200, 400]
+    assert next(r for r in responses if r.status_code == 400).json()["error"] == "invalid_grant"
     # отдельный валидный flow для refresh-гонки
     v2 = _verifier()
     tok = _token(
@@ -434,8 +433,9 @@ def test_code_and_refresh_single_use_under_concurrency(live_server, monkeypatch)
     ).json()
     refresh = {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"], "client_id": cid}
     with ThreadPoolExecutor(max_workers=2) as pool:
-        statuses = sorted(pool.map(lambda _: _token(base_url, refresh).status_code, range(2)))
-    assert statuses == [200, 400]
+        responses = list(pool.map(lambda _: _token(base_url, refresh), range(2)))
+    assert sorted(r.status_code for r in responses) == [200, 400]
+    assert next(r for r in responses if r.status_code == 400).json()["error"] == "invalid_grant"
 
 
 def _issue_access(base_url, cid):
@@ -490,6 +490,88 @@ def test_oauth_token_works_with_mcp_and_scope(live_server, monkeypatch):
         {"text": "нельзя", "area": "inbox", "type": "note"},
     )
     assert is_err
+
+
+def test_dcr_limits_redirect_uris_and_client_count(live_server, monkeypatch):
+    base_url, db_path = live_server
+    _configure(db_path, monkeypatch)
+    many_uris = [f"https://chatgpt.com/connector/oauth/id{i}" for i in range(6)]
+    r = _register(base_url, redirect_uris=many_uris)
+    assert r.status_code == 400 and r.json()["error"] == "invalid_client_metadata"
+    r = _register(base_url, redirect_uris=many_uris[:5])
+    assert r.status_code == 201
+    created_ids = []
+    for _ in range(20):
+        r = _register(base_url)
+        assert r.status_code == 201
+        created_ids.append(r.json()["client_id"])
+    with db.open_db(db_path) as conn:
+        rows = [row["client_id"] for row in conn.execute("SELECT client_id FROM oauth_clients")]
+        assert len(rows) == 20
+        assert created_ids[-1] in rows
+
+
+def test_expired_and_used_oauth_rows_are_cleaned(live_server, monkeypatch):
+    base_url, db_path = live_server
+    _configure(db_path, monkeypatch)
+    cid = _register(base_url).json()["client_id"]
+    tok = _issue_access(base_url, cid)
+    old_access_hash = auth.hash_token(tok["access_token"])
+    with db.open_db(db_path) as conn:
+        conn.execute(
+            "UPDATE oauth_tokens SET expires_at='2000-01-01T00:00:00.000000Z' WHERE token_hash=?",
+            (old_access_hash,),
+        )
+    tok2 = _issue_access(base_url, cid)
+    with db.open_db(db_path) as conn:
+        assert (
+            conn.execute(
+                "SELECT 1 FROM oauth_tokens WHERE token_hash=?", (old_access_hash,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            conn.execute(
+                "SELECT 1 FROM oauth_tokens WHERE token_hash=?",
+                (auth.hash_token(tok2["access_token"]),),
+            ).fetchone()
+            is not None
+        )
+        assert conn.execute("SELECT COUNT(*) FROM oauth_codes WHERE used_at IS NOT NULL").fetchone()[0] == 0
+
+
+def test_authorize_login_rate_limit(live_server, monkeypatch):
+    base_url, db_path = live_server
+    _configure(db_path, monkeypatch)
+    cid = _register(base_url).json()["client_id"]
+    v = _verifier()
+    params = _authorize_params(cid, v)
+    for _ in range(5):
+        assert _login(base_url, params, password="wrong").status_code == 401
+    r = _login(base_url, params, password="wrong")
+    assert r.status_code == 429 and "location" not in r.headers
+    assert "retry-after" in r.headers
+    r = _login(base_url, params)
+    assert r.status_code == 429 and "location" not in r.headers
+
+
+def test_revoke_during_authorize_does_not_500(live_server, monkeypatch):
+    base_url, db_path = live_server
+    _configure(db_path, monkeypatch)
+    cid = _register(base_url).json()["client_id"]
+    v = _verifier()
+    original = auth.verify_password
+
+    def revoke_then_verify(password, encoded):
+        with db.open_db(db_path) as conn:
+            auth.revoke_client(conn, "chatgpt")
+        return original(password, encoded)
+
+    monkeypatch.setattr(auth, "verify_password", revoke_then_verify)
+    r = _login(base_url, _authorize_params(cid, v))
+    assert r.status_code == 503 and r.json()["error"] == "temporarily_unavailable"
+    with db.open_db(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM oauth_codes").fetchone()[0] == 0
 
 
 def test_oauth_token_expiry_and_revoke(live_server, monkeypatch):

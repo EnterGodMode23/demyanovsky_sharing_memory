@@ -16,6 +16,7 @@ PERMISSIONS = ("memory_read", "memory_write", "events_read", "events_write")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 TOKEN_PREFIX = "mem_"
 PBKDF2_ITERATIONS = 600_000
+MAX_PBKDF2_ITERATIONS = 2_000_000
 
 
 def _now_utc() -> str:
@@ -92,11 +93,11 @@ def verify_password(password: str, encoded: str) -> bool:
         if scheme != "pbkdf2_sha256":
             return False
         iterations = int(iterations_raw)
-        if iterations <= 0:
+        if iterations <= 0 or iterations > MAX_PBKDF2_ITERATIONS:
             return False
         salt = _b64url_decode(salt_raw)
         expected = _b64url_decode(digest_raw)
-    except (TypeError, ValueError, binascii.Error):
+    except (TypeError, ValueError, binascii.Error, OverflowError):
         return False
     actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
     return hmac.compare_digest(actual, expected)

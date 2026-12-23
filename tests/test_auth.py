@@ -82,6 +82,37 @@ def test_password_hash_and_fingerprint(monkeypatch):
     assert auth.password_fingerprint() != fp
 
 
+@pytest.mark.parametrize(
+    "encoded",
+    [
+        "pbkdf2_sha256$0$c2FsdA$aGFzaA",
+        "pbkdf2_sha256$-1$c2FsdA$aGFzaA",
+        "pbkdf2_sha256$999999999999999999999999$c2FsdA$aGFzaA",
+        "pbkdf2_sha256$600000$!!!$aGFzaA",
+        "pbkdf2_sha256$600000$c2FsdA$!!!",
+        "",
+        "garbage",
+    ],
+)
+def test_verify_password_rejects_broken_hashes(encoded):
+    assert auth.verify_password("pw", encoded) is False
+
+
+def test_verify_password_rejects_excessive_iterations_before_pbkdf2(monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError("pbkdf2 must not be called")
+
+    monkeypatch.setattr(auth.hashlib, "pbkdf2_hmac", fail)
+    encoded = "pbkdf2_sha256$1000000000$c2FsdA$aGFzaA"
+    assert auth.verify_password("pw", encoded) is False
+
+
+def test_static_key_survives_broken_oauth_env(conn, monkeypatch):
+    token = auth.create_client(conn, "opencode", {"memory_read": ["*"]})
+    monkeypatch.setenv("MEMORY_OAUTH_PASSWORD_HASH", "garbage")
+    assert auth.authenticate(conn, f"Bearer {token}").name == "opencode"
+
+
 def test_create_oauth_client(conn):
     auth.create_oauth_client(conn, "chatgpt", {"memory_read": ["*"], "memory_write": ["*"]})
     row = conn.execute("SELECT key_hash, scopes FROM clients WHERE name='chatgpt'").fetchone()

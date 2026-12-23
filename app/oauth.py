@@ -12,12 +12,17 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
 
 from app import auth, db
 
 OAUTH_CLIENT_NAME = "chatgpt"
 STABLE_REDIRECT_URI = "https://chatgpt.com/connector_platform_oauth_redirect"
 ALLOWED_GRANT_TYPES = ("authorization_code", "refresh_token")
+MAX_REDIRECT_URIS = 5
+MAX_OAUTH_CLIENTS = 20
+LOGIN_MAX_FAILURES = 5
+LOGIN_LOCK_SECONDS = 900
 _REDIRECT_RE = re.compile(r"https://chatgpt\.com/connector/oauth/[A-Za-z0-9_-]{1,128}")
 _CHALLENGE_RE = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
@@ -71,6 +76,14 @@ def _is_allowed_resource(base: str, resource) -> bool:
     return isinstance(resource, str) and resource in (base, base + "/mcp")
 
 
+def _cleanup_expired(conn) -> None:
+    now = auth._now_utc()
+    conn.execute(
+        "DELETE FROM oauth_codes WHERE expires_at <= ? OR used_at IS NOT NULL", (now,)
+    )
+    conn.execute("DELETE FROM oauth_tokens WHERE expires_at <= ?", (now,))
+
+
 def _client_row(conn, client_id: str):
     return conn.execute(
         "SELECT client_id, client_name, name, redirect_uris FROM oauth_clients "
@@ -108,19 +121,20 @@ def _validate_authorize(request: Request, params: dict, conn):
     if not isinstance(client_id, str) or not client_id:
         raise _OAuthFlowError("invalid_request", "client_id is required")
     client_row = _client_row(conn, client_id)
-    if client_row is None:
-        raise _OAuthFlowError("invalid_request", "unknown client_id")
     redirect_uri = params.get("redirect_uri")
     try:
-        registered_redirects = json.loads(client_row["redirect_uris"])
+        registered_redirects = (
+            json.loads(client_row["redirect_uris"]) if client_row is not None else []
+        )
     except (TypeError, ValueError):
         registered_redirects = []
     if (
-        not isinstance(redirect_uri, str)
+        client_row is None
+        or not isinstance(redirect_uri, str)
         or not isinstance(registered_redirects, list)
         or redirect_uri not in registered_redirects
     ):
-        raise _OAuthFlowError("invalid_request", "redirect_uri is not registered")
+        raise _OAuthFlowError("invalid_request", "invalid client or redirect_uri")
     challenge = params.get("code_challenge")
     if not isinstance(challenge, str) or _CHALLENGE_RE.fullmatch(challenge) is None:
         raise _OAuthFlowError("invalid_request", "code_challenge is invalid")
@@ -202,6 +216,7 @@ def _pkce_ok(verifier, challenge: str) -> bool:
 
 
 def _issue_tokens(conn, oauth_client_id: str, client_name: str, fingerprint: str) -> dict:
+    _cleanup_expired(conn)
     row = conn.execute("SELECT scopes FROM clients WHERE name = ?", (client_name,)).fetchone()
     if row is None:
         raise _OAuthFlowError("invalid_grant", "client is not available")
@@ -362,13 +377,32 @@ async def authorize_submit(request: Request):
         form = await _read_form(request)
         with db.open_db(request.app.state.db_path) as conn:
             client_row, clean = _validate_authorize(request, form, conn)
-            env_hash = os.environ.get("MEMORY_OAUTH_PASSWORD_HASH") or ""
-            if not auth.verify_password(form.get("password", ""), env_hash):
-                return _render_login(clean, error="Неверный пароль", status=401)
-            fingerprint = auth.password_fingerprint()
-            if fingerprint is None:
-                return _oauth_error(503, "temporarily_unavailable", "oauth is not configured")
-            code = _random_token("mem_oc_")
+    except _OAuthFlowError as e:
+        return _oauth_error(e.status, e.error, e.description)
+
+    locked_until = getattr(request.app.state, "oauth_login_locked_until", 0.0)
+    if time.monotonic() < locked_until:
+        response = _oauth_error(429, "slow_down", "too many failed login attempts")
+        response.headers["Retry-After"] = str(max(1, int(locked_until - time.monotonic())))
+        return response
+
+    env_hash = os.environ.get("MEMORY_OAUTH_PASSWORD_HASH") or ""
+    ok = await run_in_threadpool(auth.verify_password, form.get("password", ""), env_hash)
+    if not ok:
+        failures = getattr(request.app.state, "oauth_login_failures", 0) + 1
+        if failures >= LOGIN_MAX_FAILURES:
+            request.app.state.oauth_login_locked_until = time.monotonic() + LOGIN_LOCK_SECONDS
+            request.app.state.oauth_login_failures = 0
+        else:
+            request.app.state.oauth_login_failures = failures
+        return _render_login(clean, error="Неверный пароль", status=401)
+    request.app.state.oauth_login_failures = 0
+    fingerprint = auth.password_fingerprint()
+    if fingerprint is None:
+        return _oauth_error(503, "temporarily_unavailable", "oauth is not configured")
+    code = _random_token("mem_oc_")
+    try:
+        with db.open_db(request.app.state.db_path) as conn:
             conn.execute(
                 "INSERT INTO oauth_codes(code_hash, oauth_client_id, client_name, redirect_uri, "
                 "code_challenge, resource, password_fingerprint, expires_at) "
@@ -384,8 +418,8 @@ async def authorize_submit(request: Request):
                     _utc_after(300),
                 ),
             )
-    except _OAuthFlowError as e:
-        return _oauth_error(e.status, e.error, e.description)
+    except sqlite3.IntegrityError:
+        return _oauth_error(503, "temporarily_unavailable", "oauth is not configured")
 
     parts = urlsplit(clean["redirect_uri"])
     query = parse_qsl(parts.query, keep_blank_values=True)
@@ -442,6 +476,7 @@ async def register_client(request: Request):
     if (
         not isinstance(redirect_uris, list)
         or not redirect_uris
+        or len(redirect_uris) > MAX_REDIRECT_URIS
         or not all(is_allowed_redirect_uri(uri) for uri in redirect_uris)
     ):
         return _oauth_error(400, "invalid_client_metadata", "redirect_uris are not allowed")
@@ -469,6 +504,15 @@ async def register_client(request: Request):
     client_id = "oc_" + secrets.token_urlsafe(24)
     try:
         with db.open_db(request.app.state.db_path) as conn:
+            _cleanup_expired(conn)
+            while (
+                conn.execute("SELECT COUNT(*) FROM oauth_clients").fetchone()[0]
+                >= MAX_OAUTH_CLIENTS
+            ):
+                conn.execute(
+                    "DELETE FROM oauth_clients WHERE client_id = ("
+                    "SELECT client_id FROM oauth_clients ORDER BY created_at, rowid LIMIT 1)"
+                )
             conn.execute(
                 "INSERT INTO oauth_clients(client_id, client_name, name, redirect_uris, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",

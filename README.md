@@ -84,17 +84,18 @@ OpenCode, Codex, телефон и скрипты остаются на стат
 На сервере нужны `MEMORY_PUBLIC_URL` (по умолчанию `https://memory.demyanovskiy.ru`) и `MEMORY_OAUTH_PASSWORD_HASH` в `/opt/memory/oauth.env` (`chmod 600`), подключённом через `env_file` в `docker-compose.yml`. Первичная настройка:
 
 ```bash
-# пароль владельца генерируется на сервере и остаётся только у владельца
+# пароль владельца генерируется на сервере, копируется в менеджер паролей и удаляется с сервера
+umask 077
 openssl rand -base64 32 > /opt/memory/oauth-password.txt
-chmod 600 /opt/memory/oauth-password.txt
 # если oauth.env ещё нет, создайте пустой файл перед первым docker compose up -d
-: > /opt/memory/oauth.env && chmod 600 /opt/memory/oauth.env
+: > /opt/memory/oauth.env
 cd /opt/memory && docker compose build && docker compose up -d
 # хеш пароля без вывода пароля в чат/логи
+# одинарные кавычки обязательны: Compose не интерполирует $ внутри них
 docker exec -i memory python -m app.cli hash-password < /opt/memory/oauth-password.txt > /tmp/oauth.hash
-printf 'MEMORY_OAUTH_PASSWORD_HASH=%s\n' "$(cat /tmp/oauth.hash)" > /opt/memory/oauth.env
+printf "MEMORY_OAUTH_PASSWORD_HASH='%s'\n" "$(cat /tmp/oauth.hash)" > /opt/memory/oauth.env
 chmod 600 /opt/memory/oauth.env
-rm -f /tmp/oauth.hash
+rm -f /tmp/oauth.hash /opt/memory/oauth-password.txt
 cd /opt/memory && docker compose up -d
 # клиент памяти chatgpt (без статического токена); права можно сузить
 docker exec memory python -m app.cli create-oauth-client --name chatgpt \
@@ -106,7 +107,7 @@ docker exec memory python -m app.cli create-oauth-client --name chatgpt \
 1. `chatgpt.com/plugins` → **+** → **Add custom MCP server**.
 2. Server URL: `https://memory.demyanovskiy.ru/mcp`.
 3. Authentication: **OAuth** → создать/подключить плагин.
-4. При первом обращении ввести пароль владельца из `/opt/memory/oauth-password.txt` (сохраните его в менеджер паролей).
+4. При первом обращении ввести пароль владельца (из менеджера паролей; файл на сервере удаляется после переноса).
 
 Отзыв доступа: `docker exec memory python -m app.cli revoke-key --name chatgpt` (каскадно удаляет OAuth-токены, коды и регистрации ChatGPT). Смена или удаление `MEMORY_OAUTH_PASSWORD_HASH` сразу инвалидирует все OAuth-коды и токены, не затрагивая статические ключи. Access-токен живёт 1 час, refresh-токен — 30 дней с ротацией при каждом обновлении.
 
