@@ -35,8 +35,8 @@ def _wait_http(url: str, timeout: float = 15.0) -> None:
 @contextmanager
 def _live(tmp_path):
     db_path = str(tmp_path / "live.db")
-    app = create_app(db_path)
     port = _free_port()
+    app = create_app(db_path, public_url=f"http://127.0.0.1:{port}")
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()

@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import re
@@ -40,6 +41,29 @@ def test_create_list_revoke_key(tmp_path, monkeypatch, capsys):
     assert main(["create-key", "--name", "bad", "--scopes", "{not json"]) == 1
     assert "error:" in capsys.readouterr().err
     assert main(["create-key", "--name", "bad", "--scopes", '{"root":["*"]}']) == 1
+    assert "error:" in capsys.readouterr().err
+
+
+def test_hash_password_and_create_oauth_client(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MEMORY_DB", str(tmp_path / "t.db"))
+    monkeypatch.setattr("sys.stdin", io.StringIO("cli-password\n"))
+    assert main(["hash-password"]) == 0
+    out = capsys.readouterr().out.strip()
+    assert out.startswith("pbkdf2_sha256$600000$") and "cli-password" not in out
+
+    assert (
+        main(["create-oauth-client", "--name", "chatgpt", "--scopes", '{"memory_read":["*"]}'])
+        == 0
+    )
+    created_out = capsys.readouterr().out
+    assert "chatgpt" in created_out and "oauth-disabled" not in created_out
+    with db.open_db(tmp_path / "t.db") as conn:
+        row = conn.execute("SELECT key_hash FROM clients WHERE name='chatgpt'").fetchone()
+        assert row["key_hash"].startswith("oauth-disabled:")
+    assert (
+        main(["create-oauth-client", "--name", "chatgpt", "--scopes", '{"memory_read":["*"]}'])
+        == 1
+    )
     assert "error:" in capsys.readouterr().err
 
 

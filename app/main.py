@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from mcp.server.transport_security import TransportSecuritySettings
 
-from app import api, auth, db
+from app import api, auth, db, oauth
 from app.errors import AppError
 from app.mcp_server import build_mcp
 
@@ -77,8 +77,13 @@ class BodyLimitMiddleware:
         await send({"type": "http.response.body", "body": payload})
 
 
-def create_app(db_path: str | None = None) -> FastAPI:
+def create_app(db_path: str | None = None, public_url: str | None = None) -> FastAPI:
     path = db_path or os.environ.get("MEMORY_DB") or db.DEFAULT_DB_PATH
+    public_base = (
+        public_url
+        or os.environ.get("MEMORY_PUBLIC_URL")
+        or "https://memory.demyanovskiy.ru"
+    ).rstrip("/")
     db.init_db(path)
     mcp = build_mcp(path)
 
@@ -95,6 +100,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         openapi_url=None,
     )
     app.state.db_path = path
+    app.state.public_url = public_base
 
     @app.exception_handler(AppError)
     async def app_error_handler(request: Request, exc: AppError):
@@ -121,7 +127,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 with db.open_db(path) as conn:
                     auth.authenticate(conn, request.headers.get("authorization"))
             except AppError as e:
-                return _error_response(e.status, e.code, e.message)
+                response = _error_response(e.status, e.code, e.message)
+                if e.status == 401:
+                    response.headers["WWW-Authenticate"] = oauth.www_authenticate_header(
+                        public_base
+                    )
+                return response
         return await call_next(request)
 
     @app.get("/healthz")
@@ -129,6 +140,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return {"status": "ok"}
 
     app.include_router(api.router)
+    app.include_router(oauth.router)
     # DNS-rebinding protection is off on purpose: auth is Bearer-only and Caddy terminates TLS;
     # the protection rejects the public Host header with 421.
     app.mount(

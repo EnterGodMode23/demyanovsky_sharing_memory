@@ -1,4 +1,5 @@
 import argparse
+import getpass
 import json
 import os
 import sqlite3
@@ -42,6 +43,24 @@ def _cmd_create_key(conn, args) -> None:
     print(auth.create_client(conn, args.name, scopes))
 
 
+def _cmd_create_oauth_client(conn, args) -> None:
+    scopes = json.loads(args.scopes)
+    auth.create_oauth_client(conn, args.name, scopes)
+    print(f"created oauth client {args.name}")
+
+
+def _cmd_hash_password() -> None:
+    if sys.stdin.isatty():
+        password = getpass.getpass("Password: ")
+        if password != getpass.getpass("Repeat password: "):
+            raise ValueError("passwords do not match")
+    else:
+        password = sys.stdin.readline().rstrip("\r\n")
+    if not password:
+        raise ValueError("password must not be empty")
+    print(auth.hash_password(password))
+
+
 def _cmd_list_keys(conn) -> None:
     for client in auth.list_clients(conn):
         scopes = json.dumps(client["scopes"], ensure_ascii=False)
@@ -59,6 +78,10 @@ def _build_parser() -> argparse.ArgumentParser:
     create = sub.add_parser("create-key")
     create.add_argument("--name", required=True)
     create.add_argument("--scopes", required=True)
+    create_oauth = sub.add_parser("create-oauth-client")
+    create_oauth.add_argument("--name", required=True)
+    create_oauth.add_argument("--scopes", required=True)
+    sub.add_parser("hash-password")
     sub.add_parser("list-keys")
     revoke = sub.add_parser("revoke-key")
     revoke.add_argument("--name", required=True)
@@ -70,6 +93,9 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     db_path = os.environ.get("MEMORY_DB") or db.DEFAULT_DB_PATH
     try:
+        if args.command == "hash-password":
+            _cmd_hash_password()
+            return 0
         if args.command == "backup":
             backup_dir = os.environ.get("MEMORY_BACKUP_DIR") or DEFAULT_BACKUP_DIR
             print(_backup(db_path, backup_dir))
@@ -78,6 +104,8 @@ def main(argv: list[str] | None = None) -> int:
         with db.open_db(db_path) as conn:
             if args.command == "create-key":
                 _cmd_create_key(conn, args)
+            elif args.command == "create-oauth-client":
+                _cmd_create_oauth_client(conn, args)
             elif args.command == "list-keys":
                 _cmd_list_keys(conn)
             else:
