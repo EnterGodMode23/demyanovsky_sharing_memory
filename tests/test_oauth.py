@@ -7,6 +7,8 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from app import auth, db
+from app.cli import main as cli_main
+from conftest import mcp_call, mcp_list_tools
 
 PASSWORD = "owner-test-password"
 
@@ -434,3 +436,106 @@ def test_code_and_refresh_single_use_under_concurrency(live_server, monkeypatch)
     with ThreadPoolExecutor(max_workers=2) as pool:
         statuses = sorted(pool.map(lambda _: _token(base_url, refresh).status_code, range(2)))
     assert statuses == [200, 400]
+
+
+def _issue_access(base_url, cid):
+    v = _verifier()
+    code = _code_from(_login(base_url, _authorize_params(cid, v)))
+    r = _token(
+        base_url,
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": cid,
+            "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+            "code_verifier": v,
+        },
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_oauth_token_works_with_mcp_and_scope(live_server, monkeypatch):
+    base_url, db_path = live_server
+    _configure(db_path, monkeypatch)
+    cid = _register(base_url).json()["client_id"]
+    tok = _issue_access(base_url, cid)
+    assert sorted(mcp_list_tools(base_url, tok["access_token"])) == sorted(
+        ["add_event", "get_events", "save_memory", "search_memory", "sync", "update_memory"]
+    )
+    is_err, saved = mcp_call(
+        base_url,
+        tok["access_token"],
+        "save_memory",
+        {"text": "через ChatGPT MCP", "area": "inbox", "type": "note"},
+    )
+    assert not is_err and saved["source"] == "chatgpt"
+    # урезанные права: только чтение (revoke каскадно удаляет старую регистрацию)
+    with db.open_db(db_path) as conn:
+        auth.revoke_client(conn, "chatgpt")
+        auth.create_oauth_client(conn, "chatgpt", {"memory_read": ["*"]})
+    cid2 = _register(base_url).json()["client_id"]
+    tok2 = _issue_access(base_url, cid2)
+    r = httpx.post(
+        base_url + "/v1/memories",
+        headers={"Authorization": f"Bearer {tok2['access_token']}"},
+        json={"text": "нельзя", "area": "inbox", "type": "note"},
+        timeout=10,
+    )
+    assert r.status_code == 403
+    is_err, _ = mcp_call(
+        base_url,
+        tok2["access_token"],
+        "save_memory",
+        {"text": "нельзя", "area": "inbox", "type": "note"},
+    )
+    assert is_err
+
+
+def test_oauth_token_expiry_and_revoke(live_server, monkeypatch):
+    base_url, db_path = live_server
+    _configure(db_path, monkeypatch)
+    cid = _register(base_url).json()["client_id"]
+    tok = _issue_access(base_url, cid)
+    with db.open_db(db_path) as conn:
+        conn.execute(
+            "UPDATE oauth_tokens SET expires_at='2000-01-01T00:00:00.000000Z' WHERE kind='access'"
+        )
+    r = httpx.get(
+        base_url + "/mcp",
+        headers={"Authorization": f"Bearer {tok['access_token']}"},
+        timeout=10,
+    )
+    assert r.status_code == 401
+    assert "resource_metadata" in r.headers["www-authenticate"]
+    tok = _issue_access(base_url, cid)
+    monkeypatch.setenv("MEMORY_DB", db_path)
+    assert cli_main(["revoke-key", "--name", "chatgpt"]) == 0
+    with db.open_db(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM oauth_tokens").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM oauth_codes").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM oauth_clients").fetchone()[0] == 0
+    r = httpx.get(
+        base_url + "/v1/memories",
+        headers={"Authorization": f"Bearer {tok['access_token']}"},
+        timeout=10,
+    )
+    assert r.status_code == 401
+    r = _token(
+        base_url,
+        {
+            "grant_type": "refresh_token",
+            "refresh_token": tok["refresh_token"],
+            "client_id": "oc_gone",
+        },
+    )
+    assert r.status_code == 503 and r.json()["error"] == "temporarily_unavailable"
+    # статический ключ продолжает работать независимо от OAuth
+    with db.open_db(db_path) as conn:
+        token = auth.create_client(conn, "opencode", {"memory_read": ["*"], "memory_write": ["*"]})
+    r = httpx.get(
+        base_url + "/v1/memories",
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=10,
+    )
+    assert r.status_code == 200
